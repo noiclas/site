@@ -430,7 +430,7 @@ function drawSpectrum(dt, now) {
 // Never clears: the pumpkin and its paint drops build up a painting. C clears.
 const PAINT_BG = '#141414';
 const PAINT = ['#6f9a6a', '#8fbf7f', '#3a9fc0', '#f4efe6', '#e6879a', '#c79a4a', '#1c1c1c'];
-const PUMPKIN_SRC = '/static/visualizer/pumpkin.png';
+const PUMPKIN_SRC = '/static/visualizer/pumpkin.png?v=2';
 const PK = { img: null, x: -1, y: -1, dir: Math.random() * 6.28, ang: 0, angVel: 0, spin: 1, sc: 0, pop: 0, drops: [] };
 (() => { const im = new Image(); im.onload = () => { PK.img = im; }; im.src = PUMPKIN_SRC; })();
 const rand = (a, b) => a + Math.random() * (b - a);
