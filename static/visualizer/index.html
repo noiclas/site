@@ -325,14 +325,16 @@ function analyse(dt, now) {
 /* =================================================================
    EXTENDED FEATURES — relative bands, drops, drones, vocals
    ================================================================= */
-// rel.*   : band level ÷ its own ~8 s average (MilkDrop's idea: 1 = "normal for this song", 2 = twice as loud)
+// rel.* / relAtt.* : MilkDrop's bass/mid/treb and bass_att/mid_att/treb_att — band level ÷ its own ~4 s average
+//                    (1 = "normal for this song", 2 = twice as loud); relAtt is the smoothed version
 // breakdown/build/drop : bass disappears for > 2.5 s (breakdown), highs rising meanwhile (build), bass slams back (DROP)
 // drone   : 0..1, sustained tonal sound (held synths/pads): steady spectrum + low spectral flatness
 // vocal   : 0..1, voice-range energy (0.8–4 kHz) that pulses at syllable rate and is harmonic;
 //           responds to singing/rapping but also to plucky melodic synths in that range
 // voiceEnv: 0..1, fast voice-band envelope while vocal is present (for lip-sync)
 const X = {
-  rel: { bass: 1, mid: 1, treb: 1 }, relAtt: { bass: 1, mid: 1, treb: 1 }, long: { bass: 0, mid: 0, treb: 0 },
+  rel: { bass: 1, mid: 1, treb: 1 }, relAtt: { bass: 1, mid: 1, treb: 1 },
+  md: { val: [1, 1, 1], att: [1, 1, 1], avg: [0, 0, 0], long: [0, 0, 0], frame: 0 },
   bassShort: 0, trebShort: 0, bassRef: 0, lowFor: 0, silentFor: 0,
   breakdown: false, bdStart: 0, bdTreb: 0, build: 0, drop: false, lastDrop: -100, dropCount: 0,
   mag: null, prevMag: null, flat: 1, flux: 0, drone: 0,
@@ -350,13 +352,25 @@ function analyseExtended(dt, now) {
   const sum = (lo, hi) => { let s = 0; for (let i = bin(lo); i <= bin(hi); i++) s += mag[i]; return s; };
   const eb = sum(30, 160), em = sum(300, 2500), et = sum(4000, 14000);
 
-  // --- relative bands ---
-  for (const [k, v] of [['bass', eb], ['mid', em], ['treb', et]]) {
-    if (X.long[k] <= 0) X.long[k] = v + 1e-9;
-    X.long[k] = env(X.long[k], v, dt, 8, 8);
-    X.rel[k] = v / (X.long[k] + 1e-9);
-    X.relAtt[k] = env(X.relAtt[k], X.rel[k], dt, 0.1, 0.4);
+  // --- MilkDrop's bass / mid / treb and *_att (ported from MilkDrop 2/3 plugin.cpp via butterchurn) ---
+  // imm  = band sum this frame;  avg = imm smoothed (rate .2 rising / .5 falling per frame @30fps)
+  // long = imm smoothed slowly (rate .992 @30fps ≈ 4 s; .9 for the first 50 frames)
+  // val  = imm / long  ("bass")      att = avg / long  ("bass_att")      → 1.0 = normal for this song
+  const M = X.md, fpsAdj = r => Math.pow(r, 30 * dt);
+  const imm = [sum(20, 320), sum(320, 2800), sum(2800, 11025)];
+  M.frame++;
+  for (let i = 0; i < 3; i++) {
+    if (M.long[i] <= 0) { M.long[i] = M.avg[i] = imm[i]; }
+    let r = fpsAdj(imm[i] > M.avg[i] ? 0.2 : 0.5);
+    M.avg[i] = M.avg[i] * r + imm[i] * (1 - r);
+    r = fpsAdj(M.frame < 50 ? 0.9 : 0.992);
+    M.long[i] = M.long[i] * r + imm[i] * (1 - r);
+    const ok = M.long[i] > 1e-6;
+    M.val[i] = ok ? imm[i] / M.long[i] : 1;
+    M.att[i] = ok ? M.avg[i] / M.long[i] : 1;
   }
+  X.rel = { bass: M.val[0], mid: M.val[1], treb: M.val[2] };
+  X.relAtt = { bass: M.att[0], mid: M.att[1], treb: M.att[2] };
 
   // --- breakdown / build / drop ---
   X.drop = false;
@@ -636,11 +650,17 @@ function drawPumpkin(dt, now) {
   PK.bd = env(PK.bd || 0, X.breakdown ? 1 : 0, dt, 0.6, 0.2);
   const calm = 1 - 0.6 * PK.bd;
 
-  // ---- size follows volume ----
-  PK.sc = env(PK.sc, base * (0.5 + 1.6 * F.level) * (1 + PK.pop) * (1 - 0.35 * PK.bd), dt, 0.03, 0.25);
+  // ---- continuous MilkDrop-style drive: bass/mid/treb relative to "normal for this song" ----
+  const R = X.rel, A = X.relAtt, on = 0.3 + 0.7 * clamp01(F.level / 0.05);   // shrinks in silence
+  const bassKick = Math.max(0, Math.min(2, R.bass - 1));                       // instant bump above normal
 
-  // ---- motion: wandering bounce, faster when loud and right after a beat ----
-  const speed = (60 + 700 * F.level + 900 * PK.pop) * unit * calm;
+  // ---- size: bass_att + instant bass, plus the beat pop ----
+  PK.sc = env(PK.sc, base * on * (0.6 + 0.45 * Math.min(3, A.bass) + 0.25 * bassKick) * (1 + PK.pop) * (1 - 0.35 * PK.bd), dt, 0.02, 0.2);
+
+  // ---- motion: speed from mid_att and bass bumps, faster right after a beat ----
+  const speed = (40 + 220 * Math.min(3, A.mid) + 300 * bassKick + 900 * PK.pop) * unit * calm * on;
+  // hats / bright transients throw small flecks of paint continuously
+  if (R.treb > 1.3 && Math.random() < (R.treb - 1.3) * 0.8) splatter(PK.x, PK.y, PK.sc * im.height, 2, unit * 0.6);
   PK.dir += Math.sin(now * 0.9) * 0.8 * dt;
   PK.x += Math.cos(PK.dir) * speed * dt;
   PK.y += Math.sin(PK.dir) * speed * dt;
@@ -652,7 +672,7 @@ function drawPumpkin(dt, now) {
 
   // ---- rotation: spin impulse on beats + steady drift from mids ----
   PK.angVel *= Math.exp(-dt * 2.5);
-  PK.ang += (PK.angVel + PK.spin * (F.mid * 1.5 * calm + X.drone * 0.8)) * dt;   // drones keep it slowly turning
+  PK.ang += (PK.angVel + PK.spin * (0.6 * Math.min(3, A.mid) * calm + X.drone * 0.8)) * dt;   // mids + drones keep it turning
 
   // ---- paint drops: streak while flying, land as a splat ----
   PK.drops = PK.drops.filter(d => {
@@ -872,8 +892,11 @@ function drawHeadbang(dt, now) {
   const period = 60 / (estimateBPM(now) || 120);
   const x = F.lastBeat ? (now - F.lastBeat) / period : 1;
   const p = x < 0.08 ? Math.sin(x / 0.08 * Math.PI / 2) : Math.max(0, 1 - smooth01(0.08, 0.75, x));
-  const amp = 0.1 + 0.8 * hype;
-  HB.neck.rotation.x = -0.1 + amp * p;                        // nod
+  // continuous MilkDrop-style drive on top of the beat-locked nod
+  const R = X.rel, A = X.relAtt, on = clamp01(F.level / 0.05) * (1 - 0.75 * HB.bd);
+  const bassKick = Math.max(0, Math.min(1.5, R.bass - 1));
+  const amp = (0.1 + 0.8 * hype) * (0.6 + 0.4 * Math.min(2, A.bass));
+  HB.neck.rotation.x = -0.1 + amp * p + 0.18 * bassKick * on; // nod: beat-locked + instant bass bob
   HB.neck.rotation.z = HB.side * 0.3 * hype * p                // side tilt alternates each beat
                      + Math.sin(now * 0.9) * 0.25 * Math.max(X.drone, HB.bd)   // slow sway in drones/breakdowns
                      + Math.sin(now * 2.2) * 0.12 * X.vocal;                   // sways while vocals play
@@ -881,7 +904,7 @@ function drawHeadbang(dt, now) {
   HB.head.scale.set(1 - 0.05 * X.voiceEnv, 1 + 0.1 * X.voiceEnv, 1);           // "sings" along
   HB.torso.rotation.x = 0.05 + 0.35 * hype * p;               // whole upper body bangs when loud
   HB.torso.rotation.y = Math.sin(now * 0.7) * 0.15;
-  HB.hips.position.y = 1.3 - 0.1 * p * (0.3 + hype);          // knees bounce
+  HB.hips.position.y = 1.3 - 0.1 * p * (0.3 + hype) - 0.05 * bassKick * on;   // knees bounce
 
   // ---- arms pump; right arm goes up when it gets loud ----
   HB.armUp = env(HB.armUp, hype > 0.55 ? 1 : 0, dt, 0.25, 0.6);
@@ -895,16 +918,16 @@ function drawHeadbang(dt, now) {
   // during a build-up the beams converge on him and brighten
   const vis = Math.max(smooth01(0.2, 0.55, hype), 0.6 * X.build, HB.dropFlash);
   HB.beams.forEach((b, i) => {
-    b.rotation.z = Math.sin(now * (0.7 + 0.25 * i) + i * 1.7) * (0.35 + 0.4 * hype) * (1 - 0.8 * X.build);
+    b.rotation.z = Math.sin(now * (0.7 + 0.25 * i) + i * 1.7) * (0.35 + 0.4 * hype) * (0.6 + 0.4 * Math.min(2, A.mid)) * (1 - 0.8 * X.build);
     b.rotation.x = 0.45 + Math.sin(now * 0.5 + i) * 0.15;
     b.material.color.setHSL((HB.hue + i * 0.25) % 1, 1, 0.55);
-    b.material.opacity = vis * (0.1 + 0.25 * Math.max(flash, HB.dropFlash));
+    b.material.opacity = vis * (0.07 + 0.05 * Math.min(2, A.treb) + 0.25 * Math.max(flash, HB.dropFlash));   // treble shimmer
   });
   HB.pl.forEach((l, i) => { l.color.setHSL((HB.hue + i * 0.5) % 1, 1, 0.5); l.intensity = vis * (0.8 + 2.5 * Math.max(flash, HB.dropFlash)); });
 
   // ---- fire: braziers light up when loud, a wall of fire when very loud ----
   const fireAmt = smooth01(0.35, 0.7, hype), wallAmt = smooth01(0.6, 0.85, hype);
-  HB.fireAcc = (HB.fireAcc || 0) + dt * (fireAmt * 260);
+  HB.fireAcc = (HB.fireAcc || 0) + dt * (fireAmt * 260 * (0.4 + 0.6 * Math.min(2, A.bass)));   // flames breathe with bass_att
   HB.wallAcc = (HB.wallAcc || 0) + dt * (wallAmt * 420);
   if (F.beat && fireAmt > 0) { HB.fireAcc += 40 * fireAmt; HB.wallAcc += 80 * wallAmt; }
   spawnFire(HB.fireAcc | 0, false); HB.fireAcc %= 1;
