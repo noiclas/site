@@ -7,7 +7,9 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   canvas { display: block; width: 100vw; height: 100vh; cursor: none; }
-  #gl { position: fixed; inset: 0; display: none; }
+  #gl, #md { position: fixed; inset: 0; display: none; }
+  #mdlabel { position: fixed; left: 12px; top: 10px; font: 12px ui-monospace, Menlo, monospace; color: #fff;
+             background: rgba(0,0,0,.5); padding: 4px 8px; opacity: 0; transition: opacity .6s; pointer-events: none; }
   body.ui canvas { cursor: default; }
 
   /* retro dialog */
@@ -41,6 +43,8 @@
 <body class="ui">
 <canvas id="c"></canvas>
 <canvas id="gl"></canvas>
+<canvas id="md"></canvas>
+<div id="mdlabel"></div>
 
 <div id="ui">
   <div class="win">
@@ -58,8 +62,10 @@
         <option value="spectrum">2 — Spectrum analyzer</option>
         <option value="pumpkin">3 — Pumpkin painter</option>
         <option value="headbang">4 — Pumpkin head-banger (3D)</option>
+        <option value="milkdrop">5 — MilkDrop presets</option>
       </select>
-      <div class="keys">1  beat dot   2  spectrum   3  pumpkin   4  head-banger
+      <div class="keys">1  beat dot   2  spectrum   3  pumpkin   4  head-banger   5  MilkDrop
+N / P  next / previous MilkDrop preset
 F  fullscreen      H  hide/show HUD
 C  clear canvas
 ↑/↓  sensitivity   Esc  back to this setup</div>
@@ -758,6 +764,74 @@ function drawHeadbang(dt, now) {
   HB.r.render(HB.scene, c);
 }
 
+/* ---------- 5: MilkDrop presets via butterchurn (WebGL port of MilkDrop 2) ---------- */
+const BC_URLS = ['https://cdn.jsdelivr.net/npm/butterchurn@2.6.7/lib/butterchurn.min.js',
+                 'https://cdn.jsdelivr.net/npm/butterchurn-presets@2.4.7/lib/butterchurnPresets.min.js'];
+const mdc = document.getElementById('md'), mdLabel = document.getElementById('mdlabel');
+const MD = { loading: false, failed: false, lib: null, presets: null, names: [], idx: 0, viz: null, ctx: null, lastSwitch: 0, labelTimer: 0 };
+const MD_MIN_HOLD = 20, MD_MAX_HOLD = 45;   // seconds before auto-switching presets
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script'); s.src = src; s.async = true;
+    s.onload = res; s.onerror = () => rej(new Error('failed to load ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+async function initMilkdrop() {
+  MD.loading = true;
+  try { for (const u of BC_URLS) await loadScript(u); }
+  catch (e) { MD.failed = true; console.error(e); return; }
+  MD.lib = window.butterchurn.default || window.butterchurn;
+  const P = window.butterchurnPresets.default || window.butterchurnPresets;
+  MD.presets = P.getPresets();
+  MD.names = Object.keys(MD.presets);
+  for (let i = MD.names.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [MD.names[i], MD.names[j]] = [MD.names[j], MD.names[i]]; }
+}
+
+// butterchurn works in canvas pixels; cap the ratio at 1.5 to keep big retina screens smooth
+function mdSize() {
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  mdc.width = Math.round(W * dpr); mdc.height = Math.round(H * dpr);
+  return [mdc.width, mdc.height];
+}
+addEventListener('resize', () => { if (MD.viz) { const [w, h] = mdSize(); MD.viz.setRendererSize(w, h); } });
+
+function mdLoad(i, blend) {
+  const n = MD.names.length;
+  MD.idx = ((i % n) + n) % n;
+  const name = MD.names[MD.idx];
+  MD.viz.loadPreset(MD.presets[name], blend);
+  MD.lastSwitch = performance.now() / 1000;
+  mdLabel.textContent = `${MD.idx + 1}/${n}  ${name}`;
+  mdLabel.style.opacity = 1; clearTimeout(MD.labelTimer);
+  MD.labelTimer = setTimeout(() => { mdLabel.style.opacity = 0; }, 3500);
+}
+
+function drawMilkdrop(dt, now) {
+  const msg = t => {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#888'; ctx.font = '14px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+    ctx.fillText(t, W / 2, H / 2); ctx.textAlign = 'left';
+  };
+  if (!MD.presets) { if (!MD.loading) initMilkdrop(); msg(MD.failed ? 'Could not load MilkDrop (offline?)' : 'loading MilkDrop…'); return; }
+  if (!AUDIO.ctx) { msg('Start audio first (Esc → Start or Demo beat)'); return; }
+  // (re)create the visualizer whenever the audio context changes (new device / demo)
+  if (!MD.viz || MD.ctx !== AUDIO.ctx) {
+    const [w, h] = mdSize();
+    MD.viz = MD.lib.createVisualizer(AUDIO.ctx, mdc, { width: w, height: h, pixelRatio: 1, textureRatio: 1 });
+    MD.viz.connectAudio(AUDIO.input);
+    MD.ctx = AUDIO.ctx;
+    mdLoad(MD.idx, 0);
+    if (MODE === 'milkdrop') mdc.style.display = 'block';
+  }
+  // auto-advance: on a strong beat after MD_MIN_HOLD, or regardless after MD_MAX_HOLD
+  const held = now - MD.lastSwitch;
+  if ((held > MD_MIN_HOLD && F.beat && F.beatStr > 0.6) || held > MD_MAX_HOLD) mdLoad(MD.idx + 1, 2.7);
+  MD.viz.render();
+}
+
 /* =================================================================
    LOOP / UI
    ================================================================= */
@@ -773,6 +847,7 @@ function frame(t) {
     if (MODE === 'spectrum') drawSpectrum(dt, now);
     else if (MODE === 'pumpkin') drawPumpkin(dt, now);
     else if (MODE === 'headbang') drawHeadbang(dt, now);
+    else if (MODE === 'milkdrop') drawMilkdrop(dt, now);
     else drawCalibration(dt, now);
   }
   else {
@@ -790,7 +865,7 @@ function frame(t) {
   requestAnimationFrame(frame);
 }
 
-const MODES = ['calibrate', 'spectrum', 'pumpkin', 'headbang'];
+const MODES = ['calibrate', 'spectrum', 'pumpkin', 'headbang', 'milkdrop'];
 let MODE = 'calibrate';
 try { const m = localStorage.getItem('viz-mode'); if (MODES.includes(m)) MODE = m; } catch (e) {}
 const modeSel = document.getElementById('mode'); modeSel.value = MODE;
@@ -798,6 +873,8 @@ function setMode(m) {
   MODE = m; modeSel.value = m;
   BG = m === 'pumpkin' ? PAINT_BG : '#000';
   glc.style.display = m === 'headbang' && HB.ready ? 'block' : 'none';
+  mdc.style.display = m === 'milkdrop' && MD.viz ? 'block' : 'none';
+  if (m !== 'milkdrop') mdLabel.style.opacity = 0;
   try { localStorage.setItem('viz-mode', m); } catch (e) {}
   PK.drops = [];
   clearScreen();
@@ -824,6 +901,9 @@ addEventListener('keydown', e => {
   else if (e.key === '2') setMode('spectrum');
   else if (e.key === '3') setMode('pumpkin');
   else if (e.key === '4') setMode('headbang');
+  else if (e.key === '5') setMode('milkdrop');
+  else if ((e.key === 'n' || e.key === 'N') && MODE === 'milkdrop' && MD.viz) mdLoad(MD.idx + 1, 2.0);
+  else if ((e.key === 'p' || e.key === 'P') && MODE === 'milkdrop' && MD.viz) mdLoad(MD.idx - 1, 2.0);
   else if (e.key === 'c' || e.key === 'C') { PK.drops = []; clearScreen(); }
   else if (e.key === 'ArrowUp') F.sens = Math.min(4, F.sens * 1.1);
   else if (e.key === 'ArrowDown') F.sens = Math.max(0.2, F.sens / 1.1);
