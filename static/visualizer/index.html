@@ -140,6 +140,7 @@ function makeContext() {
   AUDIO.ctx = ctx; AUDIO.analyser = analyser; AUDIO.sr = ctx.sampleRate;
   AUDIO.freq = new Uint8Array(analyser.frequencyBinCount);
   AUDIO.time = new Float32Array(analyser.fftSize);
+  AUDIO.fdb = new Float32Array(analyser.frequencyBinCount);
   return ctx;
 }
 
@@ -161,17 +162,63 @@ async function startLive(deviceId) {
     `base latency ${((ctx.baseLatency || 0) * 1000).toFixed(1)} ms`;
 }
 
+// Demo track, 12 bars at 128 BPM (~22.5 s, loops):
+//   bars 0–3  full groove ("vocal" in bars 0–1)    bars 4–7  breakdown: pad drone + noise riser, no kick/bass
+//   bars 8–11 DROP: full groove + pad ("vocal" in bars 10–11)
+const DEMO_BARS = 12;
+const demoSection = bar => (bar < 4 ? 'intro' : bar < 8 ? 'breakdown' : 'drop');
 function startDemo() {
   const ctx = makeContext();
   const out = AUDIO.input;
-  const bpm = 128, step = 60 / bpm / 2; // 8th notes
-  const noise = ctx.createBuffer(1, ctx.sampleRate * 0.2, ctx.sampleRate);
+  const bpm = 128, step = 60 / bpm / 2, bar = step * 8; // 8th notes
+  const noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
   const nd = noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
   let next = ctx.currentTime + 0.1, n = 0;
+  AUDIO.demoStart = next; AUDIO.demoBar = bar;
   const notes = [55, 55, 65.4, 55, 73.4, 55, 49, 61.7];
+  const vowels = [[700, 1200], [400, 2000], [300, 2300], [600, 1000]];
+  const pitches = [196, 220, 247, 262, 220];
+  function pad(t, len) {          // detuned A-minor chord, held for the whole bar
+    const g = ctx.createGain(), f = ctx.createBiquadFilter();
+    f.type = 'lowpass'; f.frequency.value = 1400;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.05, t + 0.15);
+    g.gain.setValueAtTime(0.05, t + len - 0.15); g.gain.linearRampToValueAtTime(0, t + len);
+    f.connect(g).connect(out);
+    for (const fq of [220, 261.6, 329.6]) for (const dt of [-3, 3]) {
+      const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = fq; o.detune.value = dt;
+      o.connect(f); o.start(t); o.stop(t + len);
+    }
+  }
+  function riser(t, len) {        // band-passed noise sweeping up through the breakdown
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = noise; s.loop = true; f.type = 'bandpass'; f.Q.value = 1.5;
+    f.frequency.setValueAtTime(600, t); f.frequency.exponentialRampToValueAtTime(9000, t + len);
+    g.gain.setValueAtTime(0.02, t); g.gain.exponentialRampToValueAtTime(0.5, t + len);
+    s.connect(f).connect(g).connect(out); s.start(t); s.stop(t + len);
+  }
+  function syllable(t, len) {     // buzzy source through two formant filters = crude sung vowel
+    const o = ctx.createOscillator(), g = ctx.createGain(), [f1, f2] = vowels[(Math.random() * 4) | 0];
+    o.type = 'sawtooth'; o.frequency.value = pitches[(Math.random() * pitches.length) | 0];
+    o.frequency.setTargetAtTime(o.frequency.value * 1.02, t, 0.1);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + 0.025);
+    g.gain.setValueAtTime(1, t + len * 0.6); g.gain.linearRampToValueAtTime(0, t + len * 0.9);
+    for (const [fq, gain] of [[f1, 2.2], [f2, 1.2]]) {
+      const bp = ctx.createBiquadFilter(), bg = ctx.createGain();
+      bp.type = 'bandpass'; bp.frequency.value = fq; bp.Q.value = 6; bg.gain.value = gain;
+      o.connect(bp).connect(bg).connect(g);
+    }
+    g.connect(out); o.start(t); o.stop(t + len);
+  }
   function sched() {
     while (next < ctx.currentTime + 0.12) {
-      const t = next;
+      const t = next, barIdx = Math.floor(n / 8) % DEMO_BARS, sec = demoSection(barIdx);
+      if (n % 8 === 0 && sec !== 'intro') pad(t, bar);
+      if (n % 8 === 0 && barIdx === 4) riser(t, bar * 4);
+      const sing = barIdx < 2 || barIdx >= 10;           // vocals in bars 0–1 and 10–11 only
+      if (sing && Math.random() < 0.8) {                  // vocal line: syllables on 16ths-ish
+        syllable(t, step * 0.5); if (Math.random() < 0.6) syllable(t + step * 0.5, step * 0.45);
+      }
+      if (sec === 'breakdown') { next += step; n++; continue; }
       if (n % 2 === 0) { // kick
         const o = ctx.createOscillator(), g = ctx.createGain();
         o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
@@ -200,7 +247,7 @@ function stopAudio() {
   clearInterval(AUDIO.demoTimer); AUDIO.demoTimer = null;
   if (AUDIO.stream) AUDIO.stream.getTracks().forEach(t => t.stop());
   if (AUDIO.ctx) AUDIO.ctx.close();
-  AUDIO.ctx = AUDIO.analyser = AUDIO.stream = AUDIO.deviceId = null;
+  AUDIO.ctx = AUDIO.analyser = AUDIO.stream = AUDIO.deviceId = null; AUDIO.demoStart = null;
 }
 
 /* Features with asymmetric envelopes (fast attack, slower release) + kick onset detection */
@@ -259,7 +306,9 @@ function analyse(dt, now) {
   m /= cnt;
   let sd = 0; for (const [t, v] of h) if (now - t <= BEAT.WINDOW) sd += (v - m) * (v - m);
   sd = Math.sqrt(sd / cnt);
-  const thr = Math.max(m + (BEAT.K / F.sens) * sd, (BEAT.PEAK_FRAC / F.sens) * peak);
+  // long memory of how hard kicks hit (~10 s decay) so quiet passages (breakdowns) don't trigger on noise
+  BEAT.longPeak = Math.max(peak, (BEAT.longPeak || 0) * Math.exp(-dt / 10));
+  const thr = Math.max(m + (BEAT.K / F.sens) * sd, (BEAT.PEAK_FRAC / F.sens) * peak, (0.25 / F.sens) * BEAT.longPeak);
   BEAT.flux = flux; BEAT.thr = thr; BEAT.peak = peak;
 
   if (flux > thr && eDb > BEAT.GATE_DB && now - F.lastBeat > BEAT.GAP) {
@@ -267,7 +316,92 @@ function analyse(dt, now) {
     F.beatStr = Math.min(1, flux / peak);
     F.beatTimes.push(now); if (F.beatTimes.length > 17) F.beatTimes.shift();
   }
-  BEAT.trace.push([flux / peak, thr / peak, F.beat]);  // normalised for display if (BEAT.trace.length > 300) BEAT.trace.shift();
+  BEAT.trace.push([flux / peak, thr / peak, F.beat]);  // normalised for display
+  if (BEAT.trace.length > 300) BEAT.trace.shift();
+
+  analyseExtended(dt, now);
+}
+
+/* =================================================================
+   EXTENDED FEATURES — relative bands, drops, drones, vocals
+   ================================================================= */
+// rel.*   : band level ÷ its own ~8 s average (MilkDrop's idea: 1 = "normal for this song", 2 = twice as loud)
+// breakdown/build/drop : bass disappears for > 2.5 s (breakdown), highs rising meanwhile (build), bass slams back (DROP)
+// drone   : 0..1, sustained tonal sound (held synths/pads): steady spectrum + low spectral flatness
+// vocal   : 0..1, voice-range energy (0.8–4 kHz) that pulses at syllable rate and is harmonic;
+//           responds to singing/rapping but also to plucky melodic synths in that range
+// voiceEnv: 0..1, fast voice-band envelope while vocal is present (for lip-sync)
+const X = {
+  rel: { bass: 1, mid: 1, treb: 1 }, relAtt: { bass: 1, mid: 1, treb: 1 }, long: { bass: 0, mid: 0, treb: 0 },
+  bassShort: 0, trebShort: 0, bassRef: 0, lowFor: 0, silentFor: 0,
+  breakdown: false, bdStart: 0, bdTreb: 0, build: 0, drop: false, lastDrop: -100, dropCount: 0,
+  mag: null, prevMag: null, flat: 1, flux: 0, drone: 0,
+  vFast: -100, vSlow: -100, vMod: 0, vFlat: 1, vocal: 0, voiceEnv: 0,
+};
+const clamp01 = v => Math.max(0, Math.min(1, v));
+
+function analyseExtended(dt, now) {
+  const fdb = AUDIO.fdb; AUDIO.analyser.getFloatFrequencyData(fdb);
+  const N = fdb.length, hz = AUDIO.sr / 2 / N;
+  if (!X.mag || X.mag.length !== N) { X.mag = new Float32Array(N); X.prevMag = new Float32Array(N); }
+  const mag = X.mag;
+  for (let i = 0; i < N; i++) mag[i] = Math.pow(10, fdb[i] / 20);
+  const bin = f => Math.max(1, Math.min(N - 1, Math.round(f / hz)));
+  const sum = (lo, hi) => { let s = 0; for (let i = bin(lo); i <= bin(hi); i++) s += mag[i]; return s; };
+  const eb = sum(30, 160), em = sum(300, 2500), et = sum(4000, 14000);
+
+  // --- relative bands ---
+  for (const [k, v] of [['bass', eb], ['mid', em], ['treb', et]]) {
+    if (X.long[k] <= 0) X.long[k] = v + 1e-9;
+    X.long[k] = env(X.long[k], v, dt, 8, 8);
+    X.rel[k] = v / (X.long[k] + 1e-9);
+    X.relAtt[k] = env(X.relAtt[k], X.rel[k], dt, 0.1, 0.4);
+  }
+
+  // --- breakdown / build / drop ---
+  X.drop = false;
+  X.bassShort = env(X.bassShort, eb, dt, 0.05, 0.3);
+  X.trebShort = env(X.trebShort, et, dt, 0.1, 0.4);
+  X.silentFor = F.level < 0.01 ? X.silentFor + dt : 0;
+  if (X.silentFor > 1.5) {                       // silence (between songs): forget everything
+    X.breakdown = false; X.lowFor = 0; X.bassRef = 0; X.build = 0;
+  } else if (!X.breakdown) {
+    X.bassRef = X.bassRef <= 0 ? X.bassShort : env(X.bassRef, X.bassShort, dt, 4, 4);  // bass level while the track is "full"
+    X.lowFor = X.bassShort < 0.3 * X.bassRef ? X.lowFor + dt : 0;
+    if (X.lowFor > 2.5) { X.breakdown = true; X.bdStart = now - X.lowFor; X.bdTreb = X.trebShort; }
+  } else {
+    // bassRef is frozen during the breakdown so it can't drift down
+    X.build = clamp01(Math.log2((X.trebShort + 1e-9) / (X.bdTreb + 1e-9)) / 2);
+    if (X.bassShort > 0.6 * X.bassRef) {
+      X.breakdown = false; X.lowFor = 0; X.build = 0;
+      X.drop = true; X.lastDrop = now; X.dropCount++;
+    } else if (now - X.bdStart > 60) { X.breakdown = false; X.bassRef = X.bassShort; X.build = 0; }
+  }
+
+  // --- drone: steady + tonal sound in 150 Hz – 6 kHz ---
+  let ls = 0, s = 0, fl = 0, c = 0;
+  for (let i = bin(150); i <= bin(6000); i++) { const m = mag[i] + 1e-12; ls += Math.log(m); s += m; fl += Math.abs(m - X.prevMag[i]); c++; }
+  X.flat = Math.exp(ls / c) / (s / c);                // 0 = pure tones, 1 = white noise
+  X.flux = env(X.flux, fl / (s + 1e-12), dt, 0.15, 0.15);   // how much the spectrum is changing
+  X.prevMag.set(mag);
+  const present = clamp01((F.level - 0.02) / 0.08);
+  const steady = clamp01(1 - (X.flux - 0.6) / 0.6), tonal = clamp01((0.5 - X.flat) / 0.3);
+  X.drone = env(X.drone, present * steady * tonal, dt, 0.8, 1.2);
+
+  // --- vocals: voice-band envelope modulated at syllable rate, harmonic ---
+  let vs = 0, vls = 0, vc = 0;
+  for (let i = bin(800); i <= bin(4000); i++) { const m = mag[i] + 1e-12; vs += m; vls += Math.log(m); vc++; }  // formant/presence range
+  const vdb = 20 * Math.log10(vs + 1e-12);
+  X.vFlat = Math.exp(vls / vc) / (vs / vc);
+  if (X.vSlow < -99) X.vFast = X.vSlow = vdb;
+  X.vFast = env(X.vFast, vdb, dt, 0.02, 0.02);
+  X.vSlow = env(X.vSlow, vdb, dt, 0.12, 0.12);       // fast − slow ≈ 1.5–8 Hz band-pass of the envelope
+  const d = X.vFast - X.vSlow;
+  X.vMod = Math.sqrt(env(X.vMod * X.vMod, d * d, dt, 0.4, 0.4));   // syllable-rate wobble, in dB
+  // NOTE: melodic synths in the 0.8–4 kHz range that pulse at a similar rate also register here
+  const syll = clamp01((X.vMod - 2) / 3), harm = clamp01((0.55 - X.vFlat) / 0.3);
+  X.vocal = env(X.vocal, present * syll * harm, dt, 0.3, 0.8);
+  X.voiceEnv = clamp01(0.5 + d / 10) * clamp01(X.vocal * 2);
 }
 
 // tempo estimate from the median gap between recent beats
@@ -350,6 +484,32 @@ function drawCalibration(dt, now) {
   ctx.textAlign = 'left';  ctx.fillText('kick onset (blue) vs threshold (red) · white = beat', gx, gy - 4);
   ctx.textAlign = 'right'; ctx.fillText(`low-end ${BEAT.eDb.toFixed(0)} dB${BEAT.eDb < BEAT.GATE_DB ? ' (too quiet)' : ''}`, gx + gw, gy - 4);
   ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+
+  // extended features: relative bands (0–3×, tick at 1× = normal), drone, vocal, build-up
+  const meters = [['BASS×', X.relAtt.bass / 3, '#f55', true], ['MID×', X.relAtt.mid / 3, '#fc5', true], ['TREB×', X.relAtt.treb / 3, '#5cf', true],
+                  ['DRONE', X.drone, '#b7f', false], ['VOCAL', X.vocal, '#7f9', false], ['BUILD', X.build, '#fff', false]];
+  const my = gy + gh + 30, mgap = 14, mw = (gw - mgap * (meters.length - 1)) / meters.length;
+  ctx.font = '12px ui-monospace, Menlo, monospace'; ctx.textBaseline = 'bottom';
+  meters.forEach(([n, v, c, rel], i) => {
+    const x = gx + i * (mw + mgap);
+    ctx.fillStyle = dim; ctx.fillText(n, x, my - 3);
+    ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fillRect(x, my, mw, 12);
+    ctx.fillStyle = c; ctx.fillRect(x, my, mw * clamp01(v), 12);
+    if (rel) { ctx.fillStyle = 'rgba(255,255,255,.6)'; ctx.fillRect(x + mw / 3 - 1, my - 2, 2, 16); }
+  });
+  ctx.textBaseline = 'alphabetic';
+
+  // breakdown / drop status above the BPM
+  ctx.textAlign = 'center';
+  ctx.font = `bold ${Math.round(Math.min(W, H) * 0.045)}px ui-monospace, Menlo, monospace`;
+  const sinceDrop = now - X.lastDrop;
+  if (sinceDrop < 2) {
+    ctx.fillStyle = `rgba(255,60,60,${1 - sinceDrop / 2})`; ctx.fillText('DROP!', W / 2, H * 0.31);
+  } else if (X.breakdown) {
+    ctx.fillStyle = 'rgba(180,140,255,.9)';
+    ctx.fillText(`BREAKDOWN · build ${Math.round(X.build * 100)}%`, W / 2, H * 0.31);
+  }
+  ctx.textAlign = 'left';
 }
 
 /* ---------- 2: spectrum analyzer ---------- */
@@ -466,11 +626,21 @@ function drawPumpkin(dt, now) {
     splatter(PK.x, PK.y, PK.sc * im.height, 12 + ((F.beatStr * 24) | 0), unit);
   }
 
+  // ---- drop: wipe to a fresh tinted canvas and explode paint everywhere ----
+  if (X.drop) {
+    BG = `hsl(${(Math.random() * 360) | 0}, 30%, 9%)`; clearScreen();
+    PK.pop = 1.2; PK.angVel += (Math.random() < 0.5 ? -1 : 1) * 14;
+    splatter(PK.x, PK.y, PK.sc * im.height, 140, unit * 1.6);
+  }
+  // breakdown: calm down (smaller, slower); vocals: squash & stretch like it's singing
+  PK.bd = env(PK.bd || 0, X.breakdown ? 1 : 0, dt, 0.6, 0.2);
+  const calm = 1 - 0.6 * PK.bd;
+
   // ---- size follows volume ----
-  PK.sc = env(PK.sc, base * (0.5 + 1.6 * F.level) * (1 + PK.pop), dt, 0.03, 0.25);
+  PK.sc = env(PK.sc, base * (0.5 + 1.6 * F.level) * (1 + PK.pop) * (1 - 0.35 * PK.bd), dt, 0.03, 0.25);
 
   // ---- motion: wandering bounce, faster when loud and right after a beat ----
-  const speed = (60 + 700 * F.level + 900 * PK.pop) * unit;
+  const speed = (60 + 700 * F.level + 900 * PK.pop) * unit * calm;
   PK.dir += Math.sin(now * 0.9) * 0.8 * dt;
   PK.x += Math.cos(PK.dir) * speed * dt;
   PK.y += Math.sin(PK.dir) * speed * dt;
@@ -482,7 +652,7 @@ function drawPumpkin(dt, now) {
 
   // ---- rotation: spin impulse on beats + steady drift from mids ----
   PK.angVel *= Math.exp(-dt * 2.5);
-  PK.ang += (PK.angVel + PK.spin * F.mid * 1.5) * dt;
+  PK.ang += (PK.angVel + PK.spin * (F.mid * 1.5 * calm + X.drone * 0.8)) * dt;   // drones keep it slowly turning
 
   // ---- paint drops: streak while flying, land as a splat ----
   PK.drops = PK.drops.filter(d => {
@@ -502,8 +672,9 @@ function drawPumpkin(dt, now) {
   });
 
   // ---- stamp the pumpkin (it's the brush) ----
+  const sing = X.voiceEnv;
   ctx.save();
-  ctx.translate(PK.x, PK.y); ctx.rotate(PK.ang); ctx.scale(PK.sc, PK.sc);
+  ctx.translate(PK.x, PK.y); ctx.rotate(PK.ang); ctx.scale(PK.sc * (1 - 0.12 * sing), PK.sc * (1 + 0.22 * sing));
   ctx.drawImage(im, -im.width / 2, -im.height / 2);
   ctx.restore();
 }
@@ -685,9 +856,17 @@ function drawHeadbang(dt, now) {
   }
   const T = HB.T;
   HB.hype = env(HB.hype, F.level, dt, 0.25, 1.2);           // smoothed loudness drives intensity
-  const hype = HB.hype;
   const flash = F.lastBeat ? Math.max(0, 1 - (now - F.lastBeat) / 0.15) : 0;
-  if (F.beat) { HB.side *= -1; HB.hue = (HB.hue + 0.13) % 1; HB.shake = hype * F.beatStr * 0.12; }
+  // breakdown: everything calms down; build-up: camera creeps in; DROP: everything goes off at once
+  HB.bd = env(HB.bd || 0, X.breakdown ? 1 : 0, dt, 0.6, 0.15);
+  if (X.drop) {
+    HB.hype = Math.max(HB.hype, 0.95); HB.shake = 0.45; HB.hot = 4; HB.dropFlash = 1;
+    HB.hue = Math.random(); spawnFire(500, true); spawnFire(200, false);
+  }
+  HB.dropFlash = (HB.dropFlash || 0) * Math.exp(-dt * 2.5);
+  const hype = HB.hype * (1 - 0.75 * HB.bd);
+  if (F.beat) { HB.side *= -1; HB.hue = (HB.hue + 0.13) % 1; HB.shake = Math.max(HB.shake, hype * F.beatStr * 0.12); }
+  HB.hue = (HB.hue + dt * 0.04 * X.drone) % 1;        // drones slowly shift the light colours
 
   // ---- head bang: snap down on the beat, rise back over the beat period ----
   const period = 60 / (estimateBPM(now) || 120);
@@ -695,8 +874,11 @@ function drawHeadbang(dt, now) {
   const p = x < 0.08 ? Math.sin(x / 0.08 * Math.PI / 2) : Math.max(0, 1 - smooth01(0.08, 0.75, x));
   const amp = 0.1 + 0.8 * hype;
   HB.neck.rotation.x = -0.1 + amp * p;                        // nod
-  HB.neck.rotation.z = HB.side * 0.3 * hype * p;              // side tilt alternates each beat
+  HB.neck.rotation.z = HB.side * 0.3 * hype * p                // side tilt alternates each beat
+                     + Math.sin(now * 0.9) * 0.25 * Math.max(X.drone, HB.bd)   // slow sway in drones/breakdowns
+                     + Math.sin(now * 2.2) * 0.12 * X.vocal;                   // sways while vocals play
   HB.neck.rotation.y = Math.sin(now * 1.3) * 0.25 + HB.side * 0.2 * hype * p;   // twist
+  HB.head.scale.set(1 - 0.05 * X.voiceEnv, 1 + 0.1 * X.voiceEnv, 1);           // "sings" along
   HB.torso.rotation.x = 0.05 + 0.35 * hype * p;               // whole upper body bangs when loud
   HB.torso.rotation.y = Math.sin(now * 0.7) * 0.15;
   HB.hips.position.y = 1.3 - 0.1 * p * (0.3 + hype);          // knees bounce
@@ -710,14 +892,15 @@ function drawHeadbang(dt, now) {
   }
 
   // ---- stage lights fade in with loudness ----
-  const vis = smooth01(0.2, 0.55, hype);
+  // during a build-up the beams converge on him and brighten
+  const vis = Math.max(smooth01(0.2, 0.55, hype), 0.6 * X.build, HB.dropFlash);
   HB.beams.forEach((b, i) => {
-    b.rotation.z = Math.sin(now * (0.7 + 0.25 * i) + i * 1.7) * (0.35 + 0.4 * hype);
+    b.rotation.z = Math.sin(now * (0.7 + 0.25 * i) + i * 1.7) * (0.35 + 0.4 * hype) * (1 - 0.8 * X.build);
     b.rotation.x = 0.45 + Math.sin(now * 0.5 + i) * 0.15;
     b.material.color.setHSL((HB.hue + i * 0.25) % 1, 1, 0.55);
-    b.material.opacity = vis * (0.1 + 0.25 * flash);
+    b.material.opacity = vis * (0.1 + 0.25 * Math.max(flash, HB.dropFlash));
   });
-  HB.pl.forEach((l, i) => { l.color.setHSL((HB.hue + i * 0.5) % 1, 1, 0.5); l.intensity = vis * (0.8 + 2.5 * flash); });
+  HB.pl.forEach((l, i) => { l.color.setHSL((HB.hue + i * 0.5) % 1, 1, 0.5); l.intensity = vis * (0.8 + 2.5 * Math.max(flash, HB.dropFlash)); });
 
   // ---- fire: braziers light up when loud, a wall of fire when very loud ----
   const fireAmt = smooth01(0.35, 0.7, hype), wallAmt = smooth01(0.6, 0.85, hype);
@@ -759,7 +942,7 @@ function drawHeadbang(dt, now) {
   // ---- camera: slow sway + shake on hard hits ----
   HB.shake *= Math.exp(-dt * 10);
   const c = HB.cam;
-  c.position.set(Math.sin(now * 0.25) * 0.9 + rand(-1, 1) * HB.shake, 2.5 + rand(-1, 1) * HB.shake, 7.4 - 0.6 * hype);
+  c.position.set(Math.sin(now * 0.25) * 0.9 + rand(-1, 1) * HB.shake, 2.5 + rand(-1, 1) * HB.shake, 7.4 - 0.6 * hype - 2.2 * X.build);
   c.lookAt(0, 2.4, 0);
   HB.r.render(HB.scene, c);
 }
@@ -828,7 +1011,8 @@ function drawMilkdrop(dt, now) {
   }
   // auto-advance: on a strong beat after MD_MIN_HOLD, or regardless after MD_MAX_HOLD
   const held = now - MD.lastSwitch;
-  if ((held > MD_MIN_HOLD && F.beat && F.beatStr > 0.6) || held > MD_MAX_HOLD) mdLoad(MD.idx + 1, 2.7);
+  if (X.drop && held > 4) mdLoad(MD.idx + 1, 0);       // hard cut on a drop
+  else if ((held > MD_MIN_HOLD && F.beat && F.beatStr > 0.6) || held > MD_MAX_HOLD) mdLoad(MD.idx + 1, 2.7);
   MD.viz.render();
 }
 
