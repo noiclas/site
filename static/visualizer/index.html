@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beat Visualizer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: none; }
+  body.ui canvas { cursor: default; }
+
+  /* retro dialog */
+  #ui { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.4); }
+  #ui.hidden { display: none; }
+  .win { width: min(460px, calc(100vw - 32px)); background: #c0c0c0; color: #000;
+         font: 13px/1.4 Tahoma, Verdana, sans-serif;
+         border: 2px solid; border-color: #fff #000 #000 #fff; box-shadow: inset -1px -1px #808080, inset 1px 1px #dfdfdf; }
+  .title { background: linear-gradient(90deg, #000080, #1084d0); color: #fff; font-weight: bold; padding: 3px 6px; }
+  .body { padding: 12px 14px 14px; }
+  .body p { margin: 0 0 10px; }
+  select, button { font: inherit; }
+  select { width: 100%; margin: 4px 0 12px; }
+  .row { display: flex; gap: 8px; justify-content: flex-end; }
+  button { min-width: 88px; padding: 4px 10px; background: #c0c0c0; border: 2px solid; border-color: #fff #000 #000 #fff; cursor: pointer; }
+  button:active { border-color: #000 #fff #fff #000; }
+  .keys { white-space: pre; overflow-x: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; background: #fff; border: 2px solid; border-color: #808080 #fff #fff #808080; padding: 6px 8px; margin: 10px 0 12px; }
+  #err { color: #a00000; min-height: 1em; }
+  .meter { display: flex; align-items: center; gap: 8px; margin: 2px 0; }
+  .meter span { width: 40px; font-size: 12px; }
+  .meter .track { flex: 1; height: 12px; background: #fff; border: 2px solid; border-color: #808080 #fff #fff #808080; }
+  .meter .track div { height: 100%; width: 0; background: #000080; }
+  #mBeat { color: #808080; width: 14px; }
+  #devinfo { font: 11px ui-monospace, Menlo, monospace; color: #333; margin: 4px 0 0; min-height: 1em; }
+
+  #hud { position: fixed; left: 8px; bottom: 8px; font: 11px/1.35 ui-monospace, Menlo, monospace; color: #fff;
+         background: rgba(0,0,0,.55); padding: 6px 8px; pointer-events: none; white-space: pre; }
+  #hud.hidden { display: none; }
+</style>
+</head>
+<body class="ui">
+<canvas id="c"></canvas>
+
+<div id="ui">
+  <div class="win">
+    <div class="title">VISUALIZER — Audio Setup</div>
+    <div class="body">
+      <p>Pick the input your system audio is routed into (e.g. <b>BlackHole 2ch</b>).</p>
+      <label for="dev">Input device</label>
+      <select id="dev"><option value="">(click "Scan devices" first)</option></select>
+      <div class="meter"><span>Input</span><div class="track"><div id="mLvl"></div></div></div>
+      <div class="meter"><span>Bass</span><div class="track"><div id="mBass"></div></div><b id="mBeat">●</b></div>
+      <div id="devinfo"></div>
+      <label for="mode" style="display:block;margin-top:10px">Visualizer</label>
+      <select id="mode">
+        <option value="calibrate">1 — Beat calibration (flash)</option>
+        <option value="spectrum">2 — Spectrum analyzer</option>
+        <option value="pumpkin">3 — Pumpkin painter</option>
+      </select>
+      <div class="keys">1  beat dot   2  spectrum   3  pumpkin
+F  fullscreen      H  hide/show HUD
+C  clear canvas
+↑/↓  sensitivity   Esc  back to this setup</div>
+      <p id="err"></p>
+      <div class="row">
+        <button id="scan">Scan devices</button>
+        <button id="demo">Demo beat</button>
+        <button id="go">Start</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="hud" class="hidden"></div>
+
+<script>
+'use strict';
+/* =================================================================
+   AUDIO  — low-latency capture + analysis
+   ================================================================= */
+const AUDIO = {
+  ctx: null, analyser: null, freq: null, time: null, stream: null, demoTimer: null,
+  sr: 48000, deviceId: null,
+};
+
+async function scanDevices() {
+  // labels are only visible after a permission grant
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach(t => t.stop());
+  } catch (e) { setErr('Microphone permission denied: ' + e.message); return; }
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  const sel = document.getElementById('dev');
+  sel.innerHTML = '';
+  let pick = '';
+  for (const d of devs) {
+    const o = document.createElement('option');
+    o.value = d.deviceId; o.textContent = d.label || d.deviceId;
+    sel.appendChild(o);
+    if (!pick && /blackhole/i.test(d.label)) pick = d.deviceId;
+  }
+  if (pick) sel.value = pick;
+  setErr(pick ? '' : 'No BlackHole device found — pick another input or install BlackHole.');
+  monitor();
+}
+
+// open the selected device right away so the meters show if audio is arriving
+async function monitor() {
+  const id = document.getElementById('dev').value;
+  try { await startLive(id); setErr(''); }
+  catch (e) { setErr('Could not open device: ' + e.message); }
+}
+document.getElementById('dev').addEventListener('change', monitor);
+
+function makeContext() {
+  stopAudio();
+  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;               // ~21 ms window @48k: fast response
+  analyser.smoothingTimeConstant = 0;    // no built-in smoothing (we do our own, asymmetric)
+  // keep the graph pulled without making sound (no feedback / double audio)
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  analyser.connect(mute).connect(ctx.destination);
+  // kick branch: 24 dB/oct low-pass at 150 Hz -> short analyser (~10 ms) for a sharp energy envelope
+  const input = ctx.createGain();
+  const lp1 = ctx.createBiquadFilter(), lp2 = ctx.createBiquadFilter();
+  lp1.type = lp2.type = 'lowpass'; lp1.frequency.value = lp2.frequency.value = 150;
+  const kick = ctx.createAnalyser(); kick.fftSize = 512;
+  input.connect(analyser);
+  input.connect(lp1).connect(lp2).connect(kick).connect(mute);
+  AUDIO.input = input; AUDIO.kick = kick; AUDIO.ktime = new Float32Array(kick.fftSize);
+  AUDIO.ctx = ctx; AUDIO.analyser = analyser; AUDIO.sr = ctx.sampleRate;
+  AUDIO.freq = new Uint8Array(analyser.frequencyBinCount);
+  AUDIO.time = new Float32Array(analyser.fftSize);
+  return ctx;
+}
+
+async function startLive(deviceId) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+      channelCount: 2, latency: 0,
+    }
+  });
+  const ctx = makeContext();
+  AUDIO.stream = stream; AUDIO.deviceId = deviceId;
+  ctx.createMediaStreamSource(stream).connect(AUDIO.input);
+  await ctx.resume();
+  const s = stream.getAudioTracks()[0].getSettings();
+  document.getElementById('devinfo').textContent =
+    `${stream.getAudioTracks()[0].label} · ${s.sampleRate || ctx.sampleRate} Hz · ${s.channelCount || '?'} ch · ` +
+    `base latency ${((ctx.baseLatency || 0) * 1000).toFixed(1)} ms`;
+}
+
+function startDemo() {
+  const ctx = makeContext();
+  const out = AUDIO.input;
+  const bpm = 128, step = 60 / bpm / 2; // 8th notes
+  const noise = ctx.createBuffer(1, ctx.sampleRate * 0.2, ctx.sampleRate);
+  const nd = noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  let next = ctx.currentTime + 0.1, n = 0;
+  const notes = [55, 55, 65.4, 55, 73.4, 55, 49, 61.7];
+  function sched() {
+    while (next < ctx.currentTime + 0.12) {
+      const t = next;
+      if (n % 2 === 0) { // kick
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+        g.gain.setValueAtTime(1, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+        o.connect(g).connect(out); o.start(t); o.stop(t + 0.32);
+      } else { // hat
+        const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+        s.buffer = noise; f.type = 'highpass'; f.frequency.value = 7000;
+        g.gain.setValueAtTime(0.5, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+        s.connect(f).connect(g).connect(out); s.start(t); s.stop(t + 0.08);
+      }
+      // bass/mid synth line
+      const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+      o.type = 'sawtooth'; o.frequency.value = notes[n % 8] * (n % 16 > 11 ? 2 : 1);
+      f.type = 'lowpass'; f.frequency.setValueAtTime(2400, t); f.frequency.exponentialRampToValueAtTime(200, t + step);
+      g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + step * 0.95);
+      o.connect(f).connect(g).connect(out); o.start(t); o.stop(t + step);
+      next += step; n++;
+    }
+  }
+  AUDIO.demoTimer = setInterval(sched, 25); sched();
+  return ctx.resume();
+}
+
+function stopAudio() {
+  clearInterval(AUDIO.demoTimer); AUDIO.demoTimer = null;
+  if (AUDIO.stream) AUDIO.stream.getTracks().forEach(t => t.stop());
+  if (AUDIO.ctx) AUDIO.ctx.close();
+  AUDIO.ctx = AUDIO.analyser = AUDIO.stream = AUDIO.deviceId = null;
+}
+
+/* Features with asymmetric envelopes (fast attack, slower release) + kick onset detection */
+const F = { bass: 0, mid: 0, high: 0, level: 0, beat: false, beatStr: 0,
+            lastBeat: 0, sens: 1.0, beatTimes: [], beatCount: 0 };
+// Onset detector on the low-passed (kick) signal:
+//   flux = rise in amplitude over the last 2 frames (linear, so loud kicks outweigh quiet bass notes)
+//   threshold = max(mean + K*std over last 1.5 s,  PEAK_FRAC * strongest onset in last 3 s)
+const BEAT = { K: 1.5, PEAK_FRAC: 0.45, GATE_DB: -55, GAP: 0.2, WINDOW: 1.5, PEAK_WINDOW: 3,
+               prev: [0, 0], hist: [], trace: [], flux: 0, thr: 0, peak: 1e-4, eDb: -120 };
+
+function bandAvg(lo, hi) {
+  const N = AUDIO.freq.length, nyq = AUDIO.sr / 2;
+  const a = Math.max(1, Math.floor(lo / nyq * N)), b = Math.min(N - 1, Math.ceil(hi / nyq * N));
+  let s = 0; for (let i = a; i <= b; i++) s += AUDIO.freq[i];
+  return s / ((b - a + 1) * 255);
+}
+const env = (cur, v, dt, atk, rel) => cur + (v - cur) * (1 - Math.exp(-dt / (v > cur ? atk : rel)));
+
+function analyse(dt, now) {
+  F.beat = false;
+  if (!AUDIO.analyser) {
+    F.bass = env(F.bass, 0, dt, .05, .3); F.mid = env(F.mid, 0, dt, .05, .3);
+    F.high = env(F.high, 0, dt, .05, .3); F.level = env(F.level, 0, dt, .05, .3);
+    return;
+  }
+  AUDIO.analyser.getByteFrequencyData(AUDIO.freq);
+  AUDIO.analyser.getFloatTimeDomainData(AUDIO.time);
+  let rms = 0; for (let i = 0; i < AUDIO.time.length; i++) rms += AUDIO.time[i] * AUDIO.time[i];
+  rms = Math.sqrt(rms / AUDIO.time.length);
+
+  const k = F.sens;
+  const bass = Math.min(1, Math.pow(bandAvg(30, 160), 1.6) * 1.6 * k);
+  const mid  = Math.min(1, bandAvg(300, 2500) * 1.8 * k);
+  const high = Math.min(1, bandAvg(4000, 14000) * 3.0 * k);
+  const lvl  = Math.min(1, rms * 3.5 * k);
+
+  F.bass  = env(F.bass, bass, dt, 0.008, 0.12);
+  F.mid   = env(F.mid, mid, dt, 0.015, 0.18);
+  F.high  = env(F.high, high, dt, 0.005, 0.08);
+  F.level = env(F.level, lvl, dt, 0.01, 0.25);
+
+  // --- kick onset ---
+  AUDIO.kick.getFloatTimeDomainData(AUDIO.ktime);
+  let ke = 0; for (let i = 0; i < AUDIO.ktime.length; i++) ke += AUDIO.ktime[i] * AUDIO.ktime[i];
+  const amp = Math.sqrt(ke / AUDIO.ktime.length);
+  const eDb = 20 * Math.log10(amp + 1e-6); BEAT.eDb = eDb;
+  const flux = Math.max(0, amp - Math.min(BEAT.prev[0], BEAT.prev[1]));  // attack can straddle two frames
+  BEAT.prev = [BEAT.prev[1], amp];
+
+  const h = BEAT.hist;
+  h.push([now, flux]);
+  while (h.length && now - h[0][0] > BEAT.PEAK_WINDOW) h.shift();
+  let m = 0, cnt = 0, peak = 1e-4;
+  for (const [t, v] of h) { if (v > peak) peak = v; if (now - t <= BEAT.WINDOW) { m += v; cnt++; } }
+  m /= cnt;
+  let sd = 0; for (const [t, v] of h) if (now - t <= BEAT.WINDOW) sd += (v - m) * (v - m);
+  sd = Math.sqrt(sd / cnt);
+  const thr = Math.max(m + (BEAT.K / F.sens) * sd, (BEAT.PEAK_FRAC / F.sens) * peak);
+  BEAT.flux = flux; BEAT.thr = thr; BEAT.peak = peak;
+
+  if (flux > thr && eDb > BEAT.GATE_DB && now - F.lastBeat > BEAT.GAP) {
+    F.beat = true; F.lastBeat = now; F.beatCount++;
+    F.beatStr = Math.min(1, flux / peak);
+    F.beatTimes.push(now); if (F.beatTimes.length > 17) F.beatTimes.shift();
+  }
+  BEAT.trace.push([flux / peak, thr / peak, F.beat]);  // normalised for display if (BEAT.trace.length > 300) BEAT.trace.shift();
+}
+
+// tempo estimate from the median gap between recent beats
+function estimateBPM(now) {
+  const t = F.beatTimes;
+  if (t.length < 4 || now - t[t.length - 1] > 3) return null;
+  const gaps = [];
+  for (let i = 1; i < t.length; i++) { const g = t[i] - t[i - 1]; if (g > 0.25 && g < 1.5) gaps.push(g); }
+  if (gaps.length < 3) return null;
+  gaps.sort((a, b) => a - b);
+  const med = gaps[gaps.length >> 1];
+  const near = gaps.filter(g => Math.abs(g - med) < med * 0.1);   // ignore missed/extra beats
+  let bpm = 60 / (near.reduce((s, g) => s + g, 0) / near.length);
+  while (bpm < 70) bpm *= 2;
+  while (bpm > 190) bpm /= 2;
+  return bpm;
+}
+
+/* =================================================================
+   RENDER
+   ================================================================= */
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, BG = '#000';
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  clearScreen();
+}
+function clearScreen() { ctx.fillStyle = BG; ctx.fillRect(0, 0, W, H); }
+addEventListener('resize', resize); resize();
+
+/* ---------- 1: beat calibration flash ---------- */
+const FLASH_MS = 110;
+function drawCalibration(dt, now) {
+  const age = now - F.lastBeat;
+  const flash = F.lastBeat ? Math.max(0, 1 - age / (FLASH_MS / 1000)) : 0;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  // beat dot: lights up on each beat, fades over FLASH_MS
+  const r = Math.min(W, H) * 0.05;
+  ctx.fillStyle = '#2a0a0a';
+  ctx.beginPath(); ctx.arc(W / 2, H * 0.2, r, 0, Math.PI * 2); ctx.fill();
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,48,48,${flash})`;
+    ctx.beginPath(); ctx.arc(W / 2, H * 0.2, r, 0, Math.PI * 2); ctx.fill();
+  }
+
+  const fg = '#fff', dim = 'rgba(255,255,255,.5)';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  const bpm = estimateBPM(now);
+  ctx.fillStyle = fg;
+  ctx.font = `bold ${Math.round(Math.min(W, H) * 0.16)}px ui-monospace, Menlo, monospace`;
+  ctx.fillText(bpm ? bpm.toFixed(1) : '---', W / 2, H * 0.42);
+  ctx.fillStyle = dim;
+  ctx.font = `${Math.round(Math.min(W, H) * 0.035)}px ui-monospace, Menlo, monospace`;
+  ctx.fillText(`BPM   ·   beats ${F.beatCount}   ·   sens ${F.sens.toFixed(2)}`, W / 2, H * 0.55);
+
+  // scrolling trace: kick onset strength (bars) vs adaptive threshold (red line); white ticks = detected beats
+  const gw = Math.min(W - 48, 900), gx = (W - gw) / 2, gh = Math.min(140, H * 0.2), gy = H * 0.66;
+  const tr = BEAT.trace, n = tr.length, sx = gw / 300, scale = gh; // values normalised to the strongest recent onset
+  ctx.fillStyle = 'rgba(255,255,255,.07)';
+  ctx.fillRect(gx, gy, gw, gh);
+  for (let i = 0; i < n; i++) {
+    const [fl, , b] = tr[i], x = gx + gw - (n - i) * sx;
+    if (b) { ctx.fillStyle = '#fff'; ctx.fillRect(x, gy, Math.max(1, sx), gh); }
+    ctx.fillStyle = '#6cf';
+    const hh = Math.min(gh, fl * scale); ctx.fillRect(x, gy + gh - hh, Math.max(1, sx - .5), hh);
+  }
+  ctx.strokeStyle = '#ff3030'; ctx.lineWidth = 2; ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = gx + gw - (n - i) * sx, y = gy + gh - Math.min(gh, tr[i][1] * scale);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  ctx.stroke(); ctx.lineWidth = 1;
+  ctx.fillStyle = dim; ctx.font = `12px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'left';  ctx.fillText('kick onset (blue) vs threshold (red) · white = beat', gx, gy - 4);
+  ctx.textAlign = 'right'; ctx.fillText(`low-end ${BEAT.eDb.toFixed(0)} dB${BEAT.eDb < BEAT.GATE_DB ? ' (too quiet)' : ''}`, gx + gw, gy - 4);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+}
+
+/* ---------- 2: spectrum analyzer ---------- */
+const NB = 96, FMIN = 30, FMAX = 16000;
+const SPEC = { fdb: null, bars: new Float32Array(NB), peaks: new Float32Array(NB) };
+const fx = (f, l, r) => l + Math.log(f / FMIN) / Math.log(FMAX / FMIN) * (r - l);
+
+function drawSpectrum(dt, now) {
+  const a = AUDIO.analyser;
+  ctx.fillStyle = '#07080c'; ctx.fillRect(0, 0, W, H);
+  const L = 24, R = W - 24;
+  const wTop = H * 0.05, wBot = H * 0.22;            // waveform
+  const sTop = H * 0.27, sBot = H - 110;             // spectrum
+  const mTop = H - 62;                               // meters
+
+  // --- waveform (same samples used for RMS level) ---
+  ctx.strokeStyle = '#2a2f3a'; ctx.strokeRect(L, wTop, R - L, wBot - wTop);
+  if (a) {
+    const t = AUDIO.time, mid = (wTop + wBot) / 2, amp = (wBot - wTop) / 2;
+    ctx.beginPath();
+    for (let i = 0; i < t.length; i++) {
+      const x = L + i / (t.length - 1) * (R - L), y = mid - Math.max(-1, Math.min(1, t[i] * F.sens)) * amp;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.strokeStyle = '#6cf'; ctx.lineWidth = 1.5; ctx.stroke(); ctx.lineWidth = 1;
+  }
+  ctx.fillStyle = '#7a8394'; ctx.font = '11px ui-monospace, Menlo, monospace'; ctx.textBaseline = 'top';
+  ctx.fillText('waveform', L + 4, wTop + 4);
+
+  // --- analysis bands ---
+  [['BASS', 30, 160, '255,80,80'], ['MID', 300, 2500, '255,200,80'], ['HIGH', 4000, 14000, '80,200,255']].forEach(([n, lo, hi, c]) => {
+    const x0 = fx(lo, L, R), x1 = fx(hi, L, R);
+    ctx.fillStyle = `rgba(${c},0.06)`; ctx.fillRect(x0, sTop, x1 - x0, sBot - sTop);
+    ctx.fillStyle = `rgba(${c},0.8)`; ctx.fillText(n, x0 + 4, sTop + 4);
+  });
+
+  // --- log-frequency bars (dB) ---
+  if (a) {
+    if (!SPEC.fdb || SPEC.fdb.length !== a.frequencyBinCount) SPEC.fdb = new Float32Array(a.frequencyBinCount);
+    a.getFloatFrequencyData(SPEC.fdb);
+  }
+  const N = SPEC.fdb ? SPEC.fdb.length : 1, nyq = AUDIO.sr / 2, gain = 20 * Math.log10(F.sens);
+  const bw = (R - L) / NB;
+  for (let i = 0; i < NB; i++) {
+    let v = 0;
+    if (a) {
+      const b0 = FMIN * Math.pow(FMAX / FMIN, i / NB) / nyq * N, b1 = FMIN * Math.pow(FMAX / FMIN, (i + 1) / NB) / nyq * N;
+      let db;
+      if (b1 - b0 < 1) { // narrower than a bin: interpolate
+        const c = (b0 + b1) / 2, k = Math.floor(c), fr = c - k;
+        db = SPEC.fdb[k] * (1 - fr) + SPEC.fdb[Math.min(N - 1, k + 1)] * fr;
+      } else { db = -200; for (let k = Math.floor(b0); k <= Math.min(N - 1, Math.ceil(b1)); k++) db = Math.max(db, SPEC.fdb[k]); }
+      v = Math.max(0, Math.min(1, (db + gain + 90) / 70));
+    }
+    SPEC.bars[i] = env(SPEC.bars[i], v, dt, 0.004, 0.06);
+    SPEC.peaks[i] = Math.max(v, SPEC.peaks[i] - dt * 0.6);
+    const h = SPEC.bars[i] * (sBot - sTop), x = L + i * bw;
+    ctx.fillStyle = `hsl(${220 - i / NB * 220}, 85%, ${45 + 20 * SPEC.bars[i]}%)`;
+    ctx.fillRect(x + 1, sBot - h, bw - 2, h);
+    ctx.fillStyle = '#fff'; ctx.fillRect(x + 1, sBot - SPEC.peaks[i] * (sBot - sTop) - 2, bw - 2, 2);
+  }
+  ctx.strokeStyle = '#2a2f3a'; ctx.beginPath(); ctx.moveTo(L, sBot + .5); ctx.lineTo(R, sBot + .5); ctx.stroke();
+  ctx.fillStyle = '#7a8394'; ctx.textAlign = 'center';
+  [50, 100, 200, 500, 1000, 2000, 5000, 10000].forEach(f => ctx.fillText(f >= 1000 ? f / 1000 + 'k' : f, fx(f, L, R), sBot + 6));
+  ctx.textAlign = 'left';
+
+  // --- extracted feature values ---
+  const meters = [['BASS', F.bass, '#f55'], ['MID', F.mid, '#fc5'], ['HIGH', F.high, '#5cf'], ['LEVEL', F.level, '#ddd']];
+  const lampW = 90, mw = (R - L - lampW) / meters.length;
+  meters.forEach(([n, v, c], i) => {
+    const x = L + i * mw;
+    ctx.fillStyle = '#7a8394'; ctx.fillText(n, x, mTop);
+    ctx.fillStyle = '#1a1d25'; ctx.fillRect(x, mTop + 16, mw - 14, 18);
+    ctx.fillStyle = c; ctx.fillRect(x, mTop + 16, (mw - 14) * v, 18);
+  });
+  const hit = now - F.lastBeat < 0.1;
+  ctx.fillStyle = hit ? '#ff3030' : '#3a1414';
+  ctx.beginPath(); ctx.arc(R - 50, mTop + 22, 16, 0, 7); ctx.fill();
+  ctx.fillStyle = '#7a8394'; ctx.fillText('BEAT', R - 64, mTop - 4);
+  ctx.textBaseline = 'alphabetic';
+}
+
+/* ---------- 3: pumpkin painter ---------- */
+// Never clears: the pumpkin and its paint drops build up a painting. C clears.
+const PAINT_BG = '#141414';
+const PAINT = ['#6f9a6a', '#8fbf7f', '#3a9fc0', '#f4efe6', '#e6879a', '#c79a4a', '#1c1c1c'];
+const PK = { img: null, x: -1, y: -1, dir: Math.random() * 6.28, ang: 0, angVel: 0, spin: 1, sc: 0, pop: 0, drops: [] };
+(() => { const im = new Image(); im.onload = () => { PK.img = im; }; im.src = '/static/visualizer/pumpkin.png'; })();
+const rand = (a, b) => a + Math.random() * (b - a);
+
+function splatter(x, y, R, n, unit) {
+  for (let i = 0; i < n && PK.drops.length < 500; i++) {
+    const a = rand(0, Math.PI * 2), v = rand(250, 1300) * unit;
+    PK.drops.push({ x: x + Math.cos(a) * R * 0.5, y: y + Math.sin(a) * R * 0.5,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: rand(2, 11) * unit,
+      c: PAINT[(Math.random() * PAINT.length) | 0], life: rand(0.15, 0.6) });
+  }
+}
+
+function drawPumpkin(dt, now) {
+  const im = PK.img; if (!im) return;
+  const unit = Math.min(W, H) / 900;                  // keeps everything proportional to the screen
+  const base = Math.min(W, H) * 0.16 / im.height;
+  if (PK.x < 0) { PK.x = W / 2; PK.y = H / 2; PK.sc = base; }
+
+  // ---- beat: pop in size, change direction, spin, throw paint ----
+  PK.pop *= Math.exp(-dt * 6);
+  if (F.beat) {
+    PK.pop = 0.35 + 0.5 * F.beatStr;
+    PK.dir += rand(-1.6, 1.6);
+    PK.spin = Math.random() < 0.5 ? -1 : 1;
+    PK.angVel += PK.spin * (4 + 8 * F.beatStr);
+    splatter(PK.x, PK.y, PK.sc * im.height, 12 + ((F.beatStr * 24) | 0), unit);
+  }
+
+  // ---- size follows volume ----
+  PK.sc = env(PK.sc, base * (0.5 + 1.6 * F.level) * (1 + PK.pop), dt, 0.03, 0.25);
+
+  // ---- motion: wandering bounce, faster when loud and right after a beat ----
+  const speed = (60 + 700 * F.level + 900 * PK.pop) * unit;
+  PK.dir += Math.sin(now * 0.9) * 0.8 * dt;
+  PK.x += Math.cos(PK.dir) * speed * dt;
+  PK.y += Math.sin(PK.dir) * speed * dt;
+  const rr = Math.min(PK.sc * Math.max(im.width, im.height) / 2, W / 2, H / 2);
+  if (PK.x < rr)     { PK.x = rr;     PK.dir = Math.PI - PK.dir; }
+  if (PK.x > W - rr) { PK.x = W - rr; PK.dir = Math.PI - PK.dir; }
+  if (PK.y < rr)     { PK.y = rr;     PK.dir = -PK.dir; }
+  if (PK.y > H - rr) { PK.y = H - rr; PK.dir = -PK.dir; }
+
+  // ---- rotation: spin impulse on beats + steady drift from mids ----
+  PK.angVel *= Math.exp(-dt * 2.5);
+  PK.ang += (PK.angVel + PK.spin * F.mid * 1.5) * dt;
+
+  // ---- paint drops: streak while flying, land as a splat ----
+  PK.drops = PK.drops.filter(d => {
+    d.x += d.vx * dt; d.y += d.vy * dt;
+    const k = Math.exp(-dt * 4); d.vx *= k; d.vy *= k; d.r *= Math.exp(-dt * 1.2);
+    d.life -= dt;
+    ctx.fillStyle = d.c;
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+    if (d.life <= 0) {
+      ctx.beginPath(); ctx.arc(d.x, d.y, d.r * 2.2, 0, Math.PI * 2); ctx.fill();
+      for (let i = 0; i < 4; i++) {
+        ctx.beginPath(); ctx.arc(d.x + rand(-4, 4) * d.r, d.y + rand(-4, 4) * d.r, d.r * rand(0.2, 0.6), 0, Math.PI * 2); ctx.fill();
+      }
+      return false;
+    }
+    return true;
+  });
+
+  // ---- stamp the pumpkin (it's the brush) ----
+  ctx.save();
+  ctx.translate(PK.x, PK.y); ctx.rotate(PK.ang); ctx.scale(PK.sc, PK.sc);
+  ctx.drawImage(im, -im.width / 2, -im.height / 2);
+  ctx.restore();
+}
+
+/* =================================================================
+   LOOP / UI
+   ================================================================= */
+const hud = document.getElementById('hud');
+const ui = document.getElementById('ui');
+const mLvl = document.getElementById('mLvl'), mBass = document.getElementById('mBass'), mBeat = document.getElementById('mBeat');
+let last = performance.now(), fpsAcc = 0, fpsN = 0, fps = 0;
+function frame(t) {
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+  const now = t / 1000;
+  analyse(dt, now);
+  if (ui.classList.contains('hidden')) {
+    if (MODE === 'spectrum') drawSpectrum(dt, now);
+    else if (MODE === 'pumpkin') drawPumpkin(dt, now);
+    else drawCalibration(dt, now);
+  }
+  else {
+    mLvl.style.width = (F.level * 100) + '%';
+    mBass.style.width = (F.bass * 100) + '%';
+    mBeat.style.color = now - F.lastBeat < 0.1 ? '#e00000' : '#808080';
+  }
+  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  if (!hud.classList.contains('hidden')) {
+    const bar = v => '█'.repeat(Math.round(v * 20)).padEnd(20, '·');
+    const lat = AUDIO.ctx ? ((AUDIO.ctx.baseLatency || 0) * 1000).toFixed(1) + 'ms base' : 'no audio';
+    hud.textContent = `bass ${bar(F.bass)}\nmid  ${bar(F.mid)}\nhigh ${bar(F.high)}\nlvl  ${bar(F.level)}\n` +
+      `${now - F.lastBeat < 0.08 ? '● BEAT' : '○'}  sens ${F.sens.toFixed(2)}  ${fps.toFixed(0)}fps  ${lat}`;
+  }
+  requestAnimationFrame(frame);
+}
+
+const MODES = ['calibrate', 'spectrum', 'pumpkin'];
+let MODE = 'calibrate';
+try { const m = localStorage.getItem('viz-mode'); if (MODES.includes(m)) MODE = m; } catch (e) {}
+const modeSel = document.getElementById('mode'); modeSel.value = MODE;
+function setMode(m) {
+  MODE = m; modeSel.value = m;
+  BG = m === 'pumpkin' ? PAINT_BG : '#000';
+  try { localStorage.setItem('viz-mode', m); } catch (e) {}
+  PK.drops = [];
+  clearScreen();
+}
+setMode(MODE);
+modeSel.addEventListener('change', () => setMode(modeSel.value));
+requestAnimationFrame(frame);
+
+function setErr(m) { document.getElementById('err').textContent = m; }
+function hideUI() { ui.classList.add('hidden'); document.body.classList.remove('ui'); clearScreen(); }
+
+document.getElementById('scan').onclick = scanDevices;
+document.getElementById('demo').onclick = async () => { await startDemo(); hideUI(); };
+document.getElementById('go').onclick = async () => {
+  const id = document.getElementById('dev').value;
+  try { if (!AUDIO.stream || AUDIO.deviceId !== id) await startLive(id); hideUI(); }
+  catch (e) { setErr('Could not open device: ' + e.message); }
+};
+
+addEventListener('keydown', e => {
+  if (e.key === 'f' || e.key === 'F') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+  else if (e.key === 'h' || e.key === 'H') hud.classList.toggle('hidden');
+  else if (e.key === '1') setMode('calibrate');
+  else if (e.key === '2') setMode('spectrum');
+  else if (e.key === '3') setMode('pumpkin');
+  else if (e.key === 'c' || e.key === 'C') { PK.drops = []; clearScreen(); }
+  else if (e.key === 'ArrowUp') F.sens = Math.min(4, F.sens * 1.1);
+  else if (e.key === 'ArrowDown') F.sens = Math.max(0.2, F.sens / 1.1);
+  else if (e.key === 'Escape' && !document.fullscreenElement) { ui.classList.remove('hidden'); document.body.classList.add('ui'); }
+});
+</script>
+</body>
+</html>
