@@ -7,6 +7,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   canvas { display: block; width: 100vw; height: 100vh; cursor: none; }
+  #gl { position: fixed; inset: 0; display: none; }
   body.ui canvas { cursor: default; }
 
   /* retro dialog */
@@ -39,6 +40,7 @@
 </head>
 <body class="ui">
 <canvas id="c"></canvas>
+<canvas id="gl"></canvas>
 
 <div id="ui">
   <div class="win">
@@ -55,8 +57,9 @@
         <option value="calibrate">1 — Beat calibration (flash)</option>
         <option value="spectrum">2 — Spectrum analyzer</option>
         <option value="pumpkin">3 — Pumpkin painter</option>
+        <option value="headbang">4 — Pumpkin head-banger (3D)</option>
       </select>
-      <div class="keys">1  beat dot   2  spectrum   3  pumpkin
+      <div class="keys">1  beat dot   2  spectrum   3  pumpkin   4  head-banger
 F  fullscreen      H  hide/show HUD
 C  clear canvas
 ↑/↓  sensitivity   Esc  back to this setup</div>
@@ -427,8 +430,9 @@ function drawSpectrum(dt, now) {
 // Never clears: the pumpkin and its paint drops build up a painting. C clears.
 const PAINT_BG = '#141414';
 const PAINT = ['#6f9a6a', '#8fbf7f', '#3a9fc0', '#f4efe6', '#e6879a', '#c79a4a', '#1c1c1c'];
+const PUMPKIN_SRC = '/static/visualizer/pumpkin.png';
 const PK = { img: null, x: -1, y: -1, dir: Math.random() * 6.28, ang: 0, angVel: 0, spin: 1, sc: 0, pop: 0, drops: [] };
-(() => { const im = new Image(); im.onload = () => { PK.img = im; }; im.src = '/static/visualizer/pumpkin.png'; })();
+(() => { const im = new Image(); im.onload = () => { PK.img = im; }; im.src = PUMPKIN_SRC; })();
 const rand = (a, b) => a + Math.random() * (b - a);
 
 function splatter(x, y, R, n, unit) {
@@ -498,6 +502,244 @@ function drawPumpkin(dt, now) {
   ctx.restore();
 }
 
+/* ---------- 4: pumpkin head-banger (three.js, loaded on demand) ---------- */
+const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const glc = document.getElementById('gl');
+const HB = { ready: false, loading: false, failed: false, hype: 0, side: 1, armUp: 0, shake: 0,
+             hot: 0, cold: 0, ufoIn: false, ufoX: -22, hue: 0, lastBeatSeen: 0 };
+const smooth01 = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+async function initHeadbang() {
+  HB.loading = true;
+  let T;
+  try { T = await import(THREE_URL); } catch (e) { HB.failed = true; console.error(e); return; }
+  HB.T = T;
+  const r = new T.WebGLRenderer({ canvas: glc, antialias: true });
+  r.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); r.setSize(W, H, false);
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x05040a);
+  scene.fog = new T.Fog(0x05040a, 18, 50);
+  const cam = new T.PerspectiveCamera(45, W / H, 0.1, 120);
+  Object.assign(HB, { r, scene, cam });
+  addEventListener('resize', () => { r.setSize(W, H, false); cam.aspect = W / H; cam.updateProjectionMatrix(); });
+
+  const mat = (c, o = {}) => new T.MeshStandardMaterial({ color: c, roughness: 0.8, ...o });
+  const add = (parent, mesh, x = 0, y = 0, z = 0) => { mesh.position.set(x, y, z); parent.add(mesh); return mesh; };
+
+  // ---- base lighting ----
+  scene.add(new T.HemisphereLight(0x8899ff, 0x221111, 1.1));
+  const key = new T.DirectionalLight(0xffffff, 1.6); key.position.set(2, 5, 6); scene.add(key);
+  HB.pl = [new T.PointLight(0xff3366, 0, 0, 0), new T.PointLight(0x33aaff, 0, 0, 0)];
+  HB.pl[0].position.set(-3, 4.5, 2); HB.pl[1].position.set(3, 4.5, 2); HB.pl.forEach(l => scene.add(l));
+
+  // ---- floor + stars ----
+  const floor = new T.Mesh(new T.PlaneGeometry(80, 80), mat(0x0c0b12, { roughness: 0.35, metalness: 0.3 }));
+  floor.rotation.x = -Math.PI / 2; scene.add(floor);
+  const sg = new T.BufferGeometry(), sp = new Float32Array(900 * 3);
+  for (let i = 0; i < 900; i++) { sp[i * 3] = rand(-60, 60); sp[i * 3 + 1] = rand(3, 40); sp[i * 3 + 2] = rand(-45, -25); }
+  sg.setAttribute('position', new T.BufferAttribute(sp, 3));
+  scene.add(new T.Points(sg, new T.PointsMaterial({ color: 0xffffff, size: 0.12, fog: false })));
+
+  // ---- the guy ----
+  const hoodie = mat(0x2a3550), pants = mat(0x18181d), skin = mat(0xd9a58a), shoe = mat(0x0d0d0d);
+  const hips = add(scene, new T.Group(), 0, 1.3, 0);
+  for (const s of [-1, 1]) {
+    add(hips, new T.Mesh(new T.CapsuleGeometry(0.15, 1.0, 6, 12), pants), 0.2 * s, -0.62, 0);
+    add(hips, new T.Mesh(new T.BoxGeometry(0.26, 0.14, 0.42), shoe), 0.2 * s, -1.24, 0.08);
+  }
+  const torso = add(hips, new T.Group());
+  const body = add(torso, new T.Mesh(new T.CapsuleGeometry(0.42, 0.6, 8, 16), hoodie), 0, 0.62, 0);
+  body.scale.set(1, 1, 0.65);
+  const arms = [];
+  for (const s of [-1, 1]) {
+    const sh = add(torso, new T.Group(), 0.5 * s, 1.12, 0); sh.rotation.z = 0.15 * s;
+    add(sh, new T.Mesh(new T.CapsuleGeometry(0.12, 0.45, 6, 10), hoodie), 0, -0.3, 0);
+    const el = add(sh, new T.Group(), 0, -0.62, 0);
+    add(el, new T.Mesh(new T.CapsuleGeometry(0.11, 0.4, 6, 10), hoodie), 0, -0.28, 0);
+    add(el, new T.Mesh(new T.SphereGeometry(0.12, 16, 12), skin), 0, -0.6, 0);
+    arms.push({ sh, el, s });
+  }
+  const neck = add(torso, new T.Group(), 0, 1.3, 0);
+  add(neck, new T.Mesh(new T.CylinderGeometry(0.12, 0.14, 0.3, 12), skin), 0, 0.1, 0);
+  const head = add(neck, new T.Group(), 0, 0.72, 0.05);
+
+  // pumpkin head: ribbed sphere with the photo projected onto the front
+  const R = 0.62, hg = new T.SphereGeometry(R, 96, 64);
+  const pos = hg.attributes.position, uv = hg.attributes.uv;
+  // where the pumpkin body sits inside pumpkin.png (576x600): x 5..571, y 54..595
+  const IW = 576, IH = 600, EX0 = 5.4, EXW = 565.8, EY0 = 54, EYH = 540.6;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const u = (EX0 + (x / R * 0.5 + 0.5) * EXW) / IW;
+    const vt = (EY0 + (0.5 - y / R * 0.5) * EYH) / IH;
+    uv.setXY(i, u, 1 - vt);
+    const az = Math.atan2(x, z), hr = Math.hypot(x, z) / R;
+    const k = 1 + 0.03 * Math.cos(az * 10) * hr;   // ribs
+    pos.setXYZ(i, x * k, y * 0.9, z * k);
+  }
+  hg.computeVertexNormals();
+  const tex = await new T.TextureLoader().loadAsync(PUMPKIN_SRC);
+  tex.colorSpace = T.SRGBColorSpace; tex.anisotropy = 4;
+  add(head, new T.Mesh(hg, new T.MeshStandardMaterial({ map: tex, roughness: 0.65 })));
+  const stem = add(head, new T.Mesh(new T.CylinderGeometry(0.08, 0.13, 0.28, 7), mat(0xa8823f, { roughness: 1 })), 0.03, 0.64, 0);
+  stem.rotation.z = -0.15;
+  Object.assign(HB, { hips, torso, neck, head, arms });
+
+  // ---- stage light beams ----
+  HB.beams = [];
+  for (let i = 0; i < 4; i++) {
+    const cg = new T.ConeGeometry(1.3, 12, 32, 1, true); cg.translate(0, -6, 0);
+    const m = new T.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide });
+    const b = add(scene, new T.Mesh(cg, m), -4.5 + i * 3, 9, -5);
+    add(scene, new T.Mesh(new T.BoxGeometry(0.5, 0.4, 0.5), mat(0x222222)), b.position.x, 9.2, -5);
+    HB.beams.push(b);
+  }
+
+  // ---- fire: braziers + particles ----
+  for (const s of [-1, 1]) {
+    const bz = add(scene, new T.Mesh(new T.CylinderGeometry(0.55, 0.35, 0.7, 16), mat(0x2b2b2b, { metalness: 0.6, roughness: 0.4 })), 3.4 * s, 0.35, -1.5);
+    bz.userData.x = 3.4 * s;
+  }
+  const spr = document.createElement('canvas'); spr.width = spr.height = 64;
+  const sx = spr.getContext('2d'), gr = sx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,.35)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  sx.fillStyle = gr; sx.fillRect(0, 0, 64, 64);
+  const NF = 1200, fg = new T.BufferGeometry();
+  HB.fpos = new Float32Array(NF * 3); HB.fcol = new Float32Array(NF * 3);
+  fg.setAttribute('position', new T.BufferAttribute(HB.fpos, 3));
+  fg.setAttribute('color', new T.BufferAttribute(HB.fcol, 3));
+  HB.fireGeo = fg;
+  const firePts = new T.Points(fg, new T.PointsMaterial({ size: 0.6, map: new T.CanvasTexture(spr), vertexColors: true, transparent: true, blending: T.AdditiveBlending, depthWrite: false }));
+  firePts.frustumCulled = false;   // particles move every frame; skip the stale bounding sphere
+  scene.add(firePts);
+  HB.fp = Array.from({ length: NF }, () => ({ life: 0, max: 1, x: 0, y: -10, z: 0, vx: 0, vy: 0, vz: 0 }));
+  HB.fireFree = 0;
+
+  // ---- UFO ----
+  const ufo = add(scene, new T.Group(), -22, 7.5, -12);
+  const saucer = add(ufo, new T.Mesh(new T.SphereGeometry(1, 48, 16), mat(0xb8c0ca, { metalness: 0.5, roughness: 0.35, emissive: 0x111418 })));
+  saucer.scale.set(1.9, 0.32, 1.9);
+  add(ufo, new T.Mesh(new T.SphereGeometry(0.75, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2),
+    new T.MeshStandardMaterial({ color: 0x66ffee, emissive: 0x1a8f80, transparent: true, opacity: 0.8, roughness: 0.1 })), 0, 0.15, 0);
+  HB.ufoLights = [];
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2;
+    const l = add(ufo, new T.Mesh(new T.SphereGeometry(0.1, 10, 8), new T.MeshBasicMaterial({ color: 0xffffff })), Math.cos(a) * 1.75, -0.02, Math.sin(a) * 1.75);
+    HB.ufoLights.push(l);
+  }
+  const bg = new T.ConeGeometry(2.2, 8, 32, 1, true); bg.translate(0, -4, 0);
+  HB.ufoBeam = add(ufo, new T.Mesh(bg, new T.MeshBasicMaterial({ color: 0x66ff99, transparent: true, opacity: 0, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide })), 0, -0.1, 0);
+  HB.ufo = ufo;
+
+  HB.ready = true;
+  if (MODE === 'headbang') glc.style.display = 'block';
+}
+
+function spawnFire(n, wall) {
+  for (let k = 0; k < n; k++) {
+    // find a dead particle (round-robin)
+    let p = null;
+    for (let tries = 0; tries < HB.fp.length; tries++) {
+      const c = HB.fp[HB.fireFree]; HB.fireFree = (HB.fireFree + 1) % HB.fp.length;
+      if (c.life <= 0) { p = c; break; }
+    }
+    if (!p) return;
+    if (wall) { p.x = rand(-7, 7); p.y = 0; p.z = rand(-6.5, -5.5); }
+    else { const s = Math.random() < 0.5 ? -1 : 1; p.x = 3.4 * s + rand(-0.35, 0.35); p.y = 0.75; p.z = -1.5 + rand(-0.35, 0.35); }
+    p.vx = rand(-0.3, 0.3); p.vy = rand(1.6, 3.6) * (wall ? 1.4 : 1); p.vz = rand(-0.2, 0.2);
+    p.max = p.life = rand(0.5, 1.2);
+  }
+}
+
+function drawHeadbang(dt, now) {
+  if (!HB.ready) {
+    if (!HB.loading) initHeadbang();
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#888'; ctx.font = '14px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+    ctx.fillText(HB.failed ? 'Could not load 3D library (offline?)' : 'loading 3D…', W / 2, H / 2); ctx.textAlign = 'left';
+    return;
+  }
+  const T = HB.T;
+  HB.hype = env(HB.hype, F.level, dt, 0.25, 1.2);           // smoothed loudness drives intensity
+  const hype = HB.hype;
+  const flash = F.lastBeat ? Math.max(0, 1 - (now - F.lastBeat) / 0.15) : 0;
+  if (F.beat) { HB.side *= -1; HB.hue = (HB.hue + 0.13) % 1; HB.shake = hype * F.beatStr * 0.12; }
+
+  // ---- head bang: snap down on the beat, rise back over the beat period ----
+  const period = 60 / (estimateBPM(now) || 120);
+  const x = F.lastBeat ? (now - F.lastBeat) / period : 1;
+  const p = x < 0.08 ? Math.sin(x / 0.08 * Math.PI / 2) : Math.max(0, 1 - smooth01(0.08, 0.75, x));
+  const amp = 0.1 + 0.8 * hype;
+  HB.neck.rotation.x = -0.1 + amp * p;                        // nod
+  HB.neck.rotation.z = HB.side * 0.3 * hype * p;              // side tilt alternates each beat
+  HB.neck.rotation.y = Math.sin(now * 1.3) * 0.25 + HB.side * 0.2 * hype * p;   // twist
+  HB.torso.rotation.x = 0.05 + 0.35 * hype * p;               // whole upper body bangs when loud
+  HB.torso.rotation.y = Math.sin(now * 0.7) * 0.15;
+  HB.hips.position.y = 1.3 - 0.1 * p * (0.3 + hype);          // knees bounce
+
+  // ---- arms pump; right arm goes up when it gets loud ----
+  HB.armUp = env(HB.armUp, hype > 0.55 ? 1 : 0, dt, 0.25, 0.6);
+  for (const a of HB.arms) {
+    const up = a.s > 0 ? HB.armUp : 0;
+    a.sh.rotation.x = (-0.35 - 0.5 * p * (0.3 + hype)) * (1 - up) + (-2.7 + 0.35 * p) * up;
+    a.el.rotation.x = (-1.0 - 0.6 * p) * (1 - up) + (-0.4 - 0.7 * p) * up;
+  }
+
+  // ---- stage lights fade in with loudness ----
+  const vis = smooth01(0.2, 0.55, hype);
+  HB.beams.forEach((b, i) => {
+    b.rotation.z = Math.sin(now * (0.7 + 0.25 * i) + i * 1.7) * (0.35 + 0.4 * hype);
+    b.rotation.x = 0.45 + Math.sin(now * 0.5 + i) * 0.15;
+    b.material.color.setHSL((HB.hue + i * 0.25) % 1, 1, 0.55);
+    b.material.opacity = vis * (0.1 + 0.25 * flash);
+  });
+  HB.pl.forEach((l, i) => { l.color.setHSL((HB.hue + i * 0.5) % 1, 1, 0.5); l.intensity = vis * (0.8 + 2.5 * flash); });
+
+  // ---- fire: braziers light up when loud, a wall of fire when very loud ----
+  const fireAmt = smooth01(0.35, 0.7, hype), wallAmt = smooth01(0.6, 0.85, hype);
+  HB.fireAcc = (HB.fireAcc || 0) + dt * (fireAmt * 260);
+  HB.wallAcc = (HB.wallAcc || 0) + dt * (wallAmt * 420);
+  if (F.beat && fireAmt > 0) { HB.fireAcc += 40 * fireAmt; HB.wallAcc += 80 * wallAmt; }
+  spawnFire(HB.fireAcc | 0, false); HB.fireAcc %= 1;
+  spawnFire(HB.wallAcc | 0, true); HB.wallAcc %= 1;
+  const fp = HB.fpos, fc = HB.fcol;
+  HB.fp.forEach((q, i) => {
+    if (q.life > 0) {
+      q.life -= dt;
+      q.vx += Math.sin(now * 6 + i) * 0.8 * dt; q.vy += 0.6 * dt;
+      q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt;
+    }
+    const t = Math.max(0, q.life / q.max);                 // 1 = just born, 0 = dead
+    fp[i * 3] = q.x; fp[i * 3 + 1] = q.life > 0 ? q.y : -10; fp[i * 3 + 2] = q.z;
+    fc[i * 3]     = t * 1.0;
+    fc[i * 3 + 1] = t * (t > 0.6 ? 0.85 : 0.35);
+    fc[i * 3 + 2] = t * (t > 0.8 ? 0.4 : 0.05);
+  });
+  HB.fireGeo.attributes.position.needsUpdate = true; HB.fireGeo.attributes.color.needsUpdate = true;
+
+  // ---- UFO: arrives after a few seconds of high energy, leaves when it calms down ----
+  if (hype > 0.55) { HB.hot += dt; HB.cold = 0; } else { HB.hot = Math.max(0, HB.hot - dt * 0.5); }
+  if (hype < 0.25) HB.cold += dt;
+  if (!HB.ufoIn && HB.hot > 3) HB.ufoIn = true;
+  if (HB.ufoIn && HB.cold > 4) HB.ufoIn = false;
+  const ufoTarget = HB.ufoIn ? 4 : (HB.ufoX > 0 ? 24 : -22);
+  HB.ufoX = env(HB.ufoX, ufoTarget, dt, 1.4, 1.4);
+  if (!HB.ufoIn && HB.ufoX > 22) HB.ufoX = -22;            // reset off-screen left for next visit
+  const u = HB.ufo;
+  u.position.set(HB.ufoX, 7.5 + Math.sin(now * 1.5) * 0.35, -12);
+  u.rotation.y += dt * (1 + 3 * flash);
+  u.rotation.z = Math.sin(now * 1.1) * 0.12;
+  if (F.beat) HB.ufoLights.forEach((l, i) => l.material.color.setHSL((HB.hue + (i % 3) * 0.33) % 1, 1, 0.6));
+  HB.ufoBeam.material.opacity = Math.abs(HB.ufoX - 4) < 3 ? 0.12 + 0.18 * flash : 0;
+
+  // ---- camera: slow sway + shake on hard hits ----
+  HB.shake *= Math.exp(-dt * 10);
+  const c = HB.cam;
+  c.position.set(Math.sin(now * 0.25) * 0.9 + rand(-1, 1) * HB.shake, 2.5 + rand(-1, 1) * HB.shake, 7.4 - 0.6 * hype);
+  c.lookAt(0, 2.4, 0);
+  HB.r.render(HB.scene, c);
+}
+
 /* =================================================================
    LOOP / UI
    ================================================================= */
@@ -512,6 +754,7 @@ function frame(t) {
   if (ui.classList.contains('hidden')) {
     if (MODE === 'spectrum') drawSpectrum(dt, now);
     else if (MODE === 'pumpkin') drawPumpkin(dt, now);
+    else if (MODE === 'headbang') drawHeadbang(dt, now);
     else drawCalibration(dt, now);
   }
   else {
@@ -529,13 +772,14 @@ function frame(t) {
   requestAnimationFrame(frame);
 }
 
-const MODES = ['calibrate', 'spectrum', 'pumpkin'];
+const MODES = ['calibrate', 'spectrum', 'pumpkin', 'headbang'];
 let MODE = 'calibrate';
 try { const m = localStorage.getItem('viz-mode'); if (MODES.includes(m)) MODE = m; } catch (e) {}
 const modeSel = document.getElementById('mode'); modeSel.value = MODE;
 function setMode(m) {
   MODE = m; modeSel.value = m;
   BG = m === 'pumpkin' ? PAINT_BG : '#000';
+  glc.style.display = m === 'headbang' && HB.ready ? 'block' : 'none';
   try { localStorage.setItem('viz-mode', m); } catch (e) {}
   PK.drops = [];
   clearScreen();
@@ -561,6 +805,7 @@ addEventListener('keydown', e => {
   else if (e.key === '1') setMode('calibrate');
   else if (e.key === '2') setMode('spectrum');
   else if (e.key === '3') setMode('pumpkin');
+  else if (e.key === '4') setMode('headbang');
   else if (e.key === 'c' || e.key === 'C') { PK.drops = []; clearScreen(); }
   else if (e.key === 'ArrowUp') F.sens = Math.min(4, F.sens * 1.1);
   else if (e.key === 'ArrowDown') F.sens = Math.max(0.2, F.sens / 1.1);
